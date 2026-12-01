@@ -138,8 +138,11 @@ impl PyClientWithMiddleware {
                 PyMiddleware::Gcs(middleware) => {
                     client = client.with(GCSMiddleware::from(middleware));
                 }
-                PyMiddleware::Azure(_middleware) => {
-                    client = client.with(AzureMiddleware::anonymous(reqwest_client.clone()));
+                PyMiddleware::Azure(middleware) => {
+                    client = client.with(AzureMiddleware::new(
+                        reqwest_client.clone(),
+                        middleware.options,
+                    ));
                 }
                 PyMiddleware::S3(middleware) => {
                     client = client.with(S3Middleware::new(
