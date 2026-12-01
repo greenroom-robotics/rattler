@@ -1,8 +1,11 @@
 use pyo3::{
-    FromPyObject, Py, PyAny, PyResult, Python,
+    FromPyObject, Py, PyAny, PyErr, PyResult, Python,
     exceptions::PyValueError,
     pyclass, pymethods,
     types::{PyAnyMethods, PyDict, PyDictMethods, PyTypeMethods},
+};
+use rattler_azure::{
+    Auth, AzureEndpointKey, AzureEndpointOptions, AzureScheme, AzureUrlError, ContainerName,
 };
 use rattler_networking::{
     GCSMiddleware, MirrorMiddleware,
@@ -129,18 +132,48 @@ impl From<PyGCSMiddleware> for GCSMiddleware {
     }
 }
 
-/// Azure middleware with no `azure-options` entries: every `az://` fetch is
-/// anonymous over https.
 #[pyclass(from_py_object)]
 #[derive(Clone)]
-pub struct PyAzureMiddleware {}
+pub struct PyAzureMiddleware {
+    pub(crate) options: HashMap<AzureEndpointKey, AzureEndpointOptions>,
+}
 
 #[pymethods]
 impl PyAzureMiddleware {
     #[new]
-    pub fn __init__() -> Self {
-        Self {}
+    #[pyo3(signature = (grants=None))]
+    pub fn __init__(grants: Option<HashMap<String, Vec<String>>>) -> PyResult<Self> {
+        let options = parse_grants(grants.unwrap_or_default())?;
+        Ok(Self { options })
     }
+}
+
+fn parse_grants(
+    grants: HashMap<String, Vec<String>>,
+) -> PyResult<HashMap<AzureEndpointKey, AzureEndpointOptions>> {
+    let mut options = HashMap::new();
+    for (written, containers) in grants {
+        let key = AzureEndpointKey::parse(&written).map_err(invalid_grant)?;
+        if options.insert(key.clone(), granted(&containers)?).is_some() {
+            return Err(PyValueError::new_err(format!(
+                "grants name the Azure endpoint `{key}` twice"
+            )));
+        }
+    }
+    Ok(options)
+}
+
+fn granted(containers: &[String]) -> PyResult<AzureEndpointOptions> {
+    let names = containers
+        .iter()
+        .map(|name| ContainerName::new(name).map_err(invalid_grant))
+        .collect::<PyResult<Vec<_>>>()?;
+    let auth = names.into_iter().map(|name| (name, Auth::DefaultChain));
+    Ok(AzureEndpointOptions::new(auth, AzureScheme::Https))
+}
+
+fn invalid_grant(err: AzureUrlError) -> PyErr {
+    PyValueError::new_err(err.to_string())
 }
 
 #[derive(Clone)]

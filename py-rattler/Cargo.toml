@@ -31,6 +31,7 @@ jiff = { version = "0.2" }
 futures = "0.3"
 parking_lot = { version = "0.12", features = ["arc_lock", "send_guard"] }
 
+rattler_azure = { path = "../crates/rattler_azure" }
 rattler_s3 = { path = "../crates/rattler_s3", features = ["serde"] }
 rattler = { path = "../crates/rattler", default-features = false, features = [
   "indicatif",

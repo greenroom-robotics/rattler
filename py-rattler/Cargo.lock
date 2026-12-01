@@ -3972,6 +3972,7 @@ dependencies = [
  "pyo3-file",
  "pythonize",
  "rattler",
+ "rattler_azure",
  "rattler_cache",
  "rattler_conda_types",
  "rattler_config",

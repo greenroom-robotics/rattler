@@ -165,35 +165,45 @@ class AzureMiddleware:
     """
     Middleware to work with az:// URLs.
 
-    The per-host `azure-options` table is not exposed to Python yet, so this
-    middleware never signs: it rewrites `az://<host>/<container>/...` to
-    `https://<host>/<container>/...`, adds an `x-ms-version` header, and sends
-    the request on. A URL already carrying a `sig` query parameter is passed
-    through untouched.
+    It rewrites `az://<host>/...` to `https://<host>/...` and adds an
+    `x-ms-version` header. A request for a container in `grants` is signed
+    with an Azure credential from the environment, such as an `az login`
+    session. On a host that is not an Azure blob endpoint, only a credential
+    in environment variables is used. Every other request is sent anonymously.
+    A URL that already carries a `sig` query parameter only has its scheme
+    rewritten.
 
-    Two cases do need the `azure-options` table and so are out of reach from
-    Python: a private container read with an ambient Azure credential rather
-    than a SAS token, and an endpoint served over plain `http`, such as the
-    Azurite emulator.
+    `grants` maps an endpoint, written `<host>` or `<host>/<account>`, to the
+    containers on it that get the credential.
+
+    Every request goes over `https`. A plain `http` endpoint, such as the
+    Azurite emulator, is not supported.
 
     This middleware must be placed *after* `AuthenticationMiddleware`; `Client`
     raises `ValueError` otherwise.
 
+    Raises:
+        ValueError: if an endpoint or a container name is not valid, or if two
+            keys name the same endpoint.
+
     Examples
     --------
     ```python
-    >>> from rattler.networking import Client
-    >>> middleware = AzureMiddleware()
+    >>> from rattler.networking import AuthenticationMiddleware, Client
+    >>> middleware = AzureMiddleware({"myaccount.blob.core.windows.net": ["private"]})
     >>> middleware
     AzureMiddleware()
-    >>> Client([middleware])
+    >>> Client([AuthenticationMiddleware(), middleware])
     Client()
+    >>> AzureMiddleware({"myaccount.blob.core.windows.net": ["Private"]}) # doctest: +IGNORE_EXCEPTION_DETAIL
+    Traceback (most recent call last):
+    ValueError: `Private` is not a valid Azure blob container name
     >>>
     ```
     """
 
-    def __init__(self) -> None:
-        self._middleware = PyAzureMiddleware()
+    def __init__(self, grants: dict[str, list[str]] | None = None) -> None:
+        self._middleware = PyAzureMiddleware(grants)
 
     def __repr__(self) -> str:
         return f"{type(self).__name__}()"
