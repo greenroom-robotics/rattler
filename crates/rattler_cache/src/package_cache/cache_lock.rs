@@ -1,6 +1,7 @@
 use std::{
     fmt::{Debug, Formatter},
     io::{Read, Seek, SeekFrom, Write},
+    ops::{Deref, DerefMut},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -171,7 +172,8 @@ impl CacheGlobalLock {
 ///
 /// This struct manages access to a `.lock` file that stores metadata about a cache entry,
 /// including its revision number and optional SHA256 hash. It does not provide filesystem
-/// locking - concurrent access should be coordinated via [`CacheGlobalLock`].
+/// locking by itself - populating an entry takes the exclusive lock through
+/// [`CacheMetadataFile::lock_exclusive`].
 pub struct CacheMetadataFile {
     file: Arc<std::fs::File>,
 }
@@ -224,6 +226,53 @@ impl CacheMetadataFile {
             })
         })
         .await
+    }
+}
+
+impl CacheMetadataFile {
+    /// Blocks until this process holds the exclusive file lock on the
+    /// metadata file, and returns the handle in a guard that releases the
+    /// lock on drop.
+    pub(super) async fn lock_exclusive(
+        self,
+    ) -> Result<LockedCacheMetadata, PackageCacheLayerError> {
+        let file = self.file.clone();
+        simple_spawn_blocking::tokio::run_blocking_task(move || {
+            file.lock().map_err(|e| {
+                PackageCacheLayerError::LockError(
+                    "failed to acquire exclusive lock on cache metadata file".to_string(),
+                    e,
+                )
+            })
+        })
+        .await?;
+        Ok(LockedCacheMetadata { metadata: self })
+    }
+}
+
+/// A [`CacheMetadataFile`] whose file is exclusively locked by this process
+/// for as long as the guard lives.
+pub(super) struct LockedCacheMetadata {
+    metadata: CacheMetadataFile,
+}
+
+impl Deref for LockedCacheMetadata {
+    type Target = CacheMetadataFile;
+
+    fn deref(&self) -> &CacheMetadataFile {
+        &self.metadata
+    }
+}
+
+impl DerefMut for LockedCacheMetadata {
+    fn deref_mut(&mut self) -> &mut CacheMetadataFile {
+        &mut self.metadata
+    }
+}
+
+impl Drop for LockedCacheMetadata {
+    fn drop(&mut self) {
+        let _ = FileExt::unlock(&*self.metadata.file);
     }
 }
 

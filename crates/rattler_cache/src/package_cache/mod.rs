@@ -13,8 +13,8 @@ use std::{
 };
 
 pub use cache_key::CacheKey;
-use cache_lock::CacheMetadataFile;
 pub use cache_lock::{CacheGlobalLock, CacheMetadata};
+use cache_lock::{CacheMetadataFile, LockedCacheMetadata};
 use dashmap::DashMap;
 use fs_err::tokio as tokio_fs;
 use futures::TryFutureExt;
@@ -1230,6 +1230,10 @@ fn is_transient_rename_error(err: &std::io::Error) -> bool {
 }
 
 /// Shared logic for validating a package.
+///
+/// Validation first runs without any file lock. Only a miss takes the
+/// exclusive lock on the metadata file, so concurrent processes populate an
+/// entry one at a time and every later one finds it already in place.
 async fn validate_package_common<F, Fut, E>(
     path: PathBuf,
     known_valid_revision: Option<u64>,
@@ -1243,197 +1247,242 @@ where
     Fut: Future<Output = Result<Option<Sha256Hash>, E>> + 'static,
     E: Error + Send + Sync + 'static,
 {
-    // Only population may create directories or open metadata for writing.
-    // Concurrent access is coordinated via the global cache lock.
     let lock_file_path = cache_lock::metadata_path(&path);
-    let mut metadata = if fetch.is_some() {
-        if let Some(root_dir) = lock_file_path.parent() {
-            tokio_fs::create_dir_all(root_dir)
-                .map_err(|e| {
-                    PackageCacheLayerError::LockError(
-                        format!("failed to create cache directory: '{}'", root_dir.display()),
-                        e,
-                    )
-                })
-                .await?;
-        }
-        Some(CacheMetadataFile::acquire(&lock_file_path).await?)
-    } else {
-        CacheMetadataFile::open_existing(&lock_file_path).await?
+    let mut metadata = open_metadata(&lock_file_path, fetch.is_some()).await?;
+
+    let existing = validate_existing(
+        &path,
+        known_valid_revision,
+        given_sha,
+        metadata.as_mut(),
+        reporter.as_deref(),
+        validation_mode,
+    )
+    .await?;
+    if let Some(valid) = existing {
+        return Ok(valid);
+    }
+
+    let Some(fetch_fn) = fetch else {
+        return Err(PackageCacheLayerError::InvalidPackage);
     };
-    let (cache_revision, locked_sha256) = match metadata.as_mut() {
+    let mut locked = metadata
+        .expect("fetching opens writable cache metadata")
+        .lock_exclusive()
+        .await?;
+
+    let populated_meanwhile = validate_existing(
+        &path,
+        known_valid_revision,
+        given_sha,
+        Some(&mut locked),
+        reporter.as_deref(),
+        validation_mode,
+    )
+    .await?;
+    if let Some(valid) = populated_meanwhile {
+        return Ok(valid);
+    }
+
+    fetch_and_swap(&path, &fetch_fn, &mut locked).await
+}
+
+/// Opens the metadata file of an entry. Only population may create
+/// directories or open the metadata for writing.
+async fn open_metadata(
+    lock_file_path: &Path,
+    for_population: bool,
+) -> Result<Option<CacheMetadataFile>, PackageCacheLayerError> {
+    if !for_population {
+        return CacheMetadataFile::open_existing(lock_file_path).await;
+    }
+    if let Some(root_dir) = lock_file_path.parent() {
+        tokio_fs::create_dir_all(root_dir)
+            .map_err(|e| {
+                PackageCacheLayerError::LockError(
+                    format!("failed to create cache directory: '{}'", root_dir.display()),
+                    e,
+                )
+            })
+            .await?;
+    }
+    Ok(Some(CacheMetadataFile::acquire(lock_file_path).await?))
+}
+
+/// Returns the metadata of the entry at `path` if it is present and valid.
+async fn validate_existing(
+    path: &Path,
+    known_valid_revision: Option<u64>,
+    given_sha: Option<&Sha256Hash>,
+    mut metadata: Option<&mut CacheMetadataFile>,
+    reporter: Option<&dyn CacheReporter>,
+    validation_mode: ValidationMode,
+) -> Result<Option<CacheMetadata>, PackageCacheLayerError> {
+    let (cache_revision, locked_sha256) = match metadata.as_deref_mut() {
         Some(metadata) => (metadata.read_revision()?, metadata.read_sha256()?),
         None => (0, None),
     };
 
     let hash_mismatch = !cache_lock::sha256_satisfies(given_sha, locked_sha256.as_ref());
 
-    let cache_dir_exists = path.is_dir();
-    if cache_dir_exists && !hash_mismatch {
-        let path_inner = path.clone();
-
-        let reporter = reporter.as_deref().map(|r| (r, r.on_validate_start()));
-
-        // If we know the revision is already valid we can return immediately.
-        if metadata.is_some() && known_valid_revision == Some(cache_revision) {
-            if let Some((reporter, index)) = reporter {
-                reporter.on_validate_complete(index);
-            }
-            return Ok(CacheMetadata {
-                revision: cache_revision,
-                sha256: locked_sha256,
-                path: path_inner,
-                index_json: None,
-                paths_json: None,
-            });
-        }
-
-        // Validate the package directory.
-        let validation_result = tokio::task::spawn_blocking(move || {
-            validate_package_directory(&path_inner, validation_mode)
-        })
-        .await;
-
-        if let Some((reporter, index)) = reporter {
-            reporter.on_validate_complete(index);
-        }
-
-        match validation_result {
-            Ok(Ok((index_json, paths_json))) => {
-                tracing::debug!("validation succeeded");
-                return Ok(CacheMetadata {
-                    revision: cache_revision,
-                    sha256: locked_sha256,
-                    path,
-                    index_json: Some(index_json),
-                    paths_json: Some(paths_json),
-                });
-            }
-            Ok(Err(e)) => {
-                tracing::warn!("validation for {path:?} failed: {e}");
-                if let Some(cause) = e.source() {
-                    tracing::debug!(
-                        "  Caused by: {}",
-                        std::iter::successors(Some(cause), |e| (*e).source())
-                            .format("\n  Caused by: ")
-                    );
-                }
-            }
-            Err(e) => {
-                if let Ok(panic) = e.try_into_panic() {
-                    std::panic::resume_unwind(panic)
-                }
-            }
-        }
-    } else if !cache_dir_exists {
+    if !path.is_dir() {
         tracing::debug!("cache directory does not exist");
-    } else if hash_mismatch {
+        return Ok(None);
+    }
+    if hash_mismatch {
         tracing::warn!(
             "hash mismatch, wanted a package at location {} with hash {} but the cached package has hash {}, fetching package",
             path.display(),
             given_sha.map_or(String::from("<unknown>"), hex::encode),
             locked_sha256.map_or(String::from("<unknown>"), hex::encode)
         );
+        return Ok(None);
     }
 
-    // If the cache is stale, we need to fetch the package again.
-    // Since we hold the global cache lock, we can safely update the metadata
-    // and fetch the package without worrying about concurrent modifications.
-    if let Some(ref fetch_fn) = fetch {
-        // Bump the revision and forget the old hash until the new package is
-        // in place, so an interrupted fetch never leaves a hash behind that
-        // vouches for content it did not produce.
-        metadata
-            .as_mut()
-            .expect("fetching opens writable cache metadata")
-            .write_revision_and_sha(cache_revision + 1, None)
-            .await?;
+    let reporter = reporter.map(|r| (r, r.on_validate_start()));
 
-        // Create a temporary directory in the same parent folder for atomic extraction.
-        // Using the same parent ensures the rename operation is atomic (same filesystem).
-        let parent_dir = path.parent().ok_or_else(|| {
+    // If we know the revision is already valid we can return immediately.
+    if metadata.is_some() && known_valid_revision == Some(cache_revision) {
+        if let Some((reporter, index)) = reporter {
+            reporter.on_validate_complete(index);
+        }
+        return Ok(Some(CacheMetadata {
+            revision: cache_revision,
+            sha256: locked_sha256,
+            path: path.to_path_buf(),
+            index_json: None,
+            paths_json: None,
+        }));
+    }
+
+    let path_inner = path.to_path_buf();
+    let validation_result = tokio::task::spawn_blocking(move || {
+        validate_package_directory(&path_inner, validation_mode)
+    })
+    .await;
+
+    if let Some((reporter, index)) = reporter {
+        reporter.on_validate_complete(index);
+    }
+
+    match validation_result {
+        Ok(Ok((index_json, paths_json))) => {
+            tracing::debug!("validation succeeded");
+            Ok(Some(CacheMetadata {
+                revision: cache_revision,
+                sha256: locked_sha256,
+                path: path.to_path_buf(),
+                index_json: Some(index_json),
+                paths_json: Some(paths_json),
+            }))
+        }
+        Ok(Err(e)) => {
+            tracing::warn!("validation for {path:?} failed: {e}");
+            if let Some(cause) = e.source() {
+                tracing::debug!(
+                    "  Caused by: {}",
+                    std::iter::successors(Some(cause), |e| (*e).source()).format("\n  Caused by: ")
+                );
+            }
+            Ok(None)
+        }
+        Err(e) => match e.try_into_panic() {
+            Ok(panic) => std::panic::resume_unwind(panic),
+            Err(_) => Ok(None),
+        },
+    }
+}
+
+/// Fetches the package into a temporary directory and swaps it into `path`.
+/// The held lock proves that no other process populates the entry meanwhile.
+async fn fetch_and_swap<F, Fut, E>(
+    path: &Path,
+    fetch_fn: &F,
+    locked: &mut LockedCacheMetadata,
+) -> Result<CacheMetadata, PackageCacheLayerError>
+where
+    F: Fn(PathBuf) -> Fut + Send,
+    Fut: Future<Output = Result<Option<Sha256Hash>, E>> + 'static,
+    E: Error + Send + Sync + 'static,
+{
+    let cache_revision = locked.read_revision()?;
+
+    // Bump the revision and forget the old hash until the new package is
+    // in place, so an interrupted fetch never leaves a hash behind that
+    // vouches for content it did not produce.
+    locked
+        .write_revision_and_sha(cache_revision + 1, None)
+        .await?;
+
+    // Create a temporary directory in the same parent folder for atomic extraction.
+    // Using the same parent ensures the rename operation is atomic (same filesystem).
+    let parent_dir = path.parent().ok_or_else(|| {
+        PackageCacheLayerError::OtherError(Box::new(std::io::Error::other(format!(
+            "cache path '{}' has no parent directory",
+            path.display()
+        ))))
+    })?;
+
+    let prefix = path.file_name().and_then(|n| n.to_str()).unwrap_or("pkg");
+
+    // Use tempfile::Builder to create a temp directory with automatic cleanup on failure
+    let temp_dir = tempfile::Builder::new()
+        .prefix(&format!(".{prefix}"))
+        .tempdir_in(parent_dir)
+        .map_err(|e| {
             PackageCacheLayerError::OtherError(Box::new(std::io::Error::other(format!(
-                "cache path '{}' has no parent directory",
-                path.display()
+                "failed to create temp directory in '{}': {}",
+                parent_dir.display(),
+                e
             ))))
         })?;
 
-        let prefix = path.file_name().and_then(|n| n.to_str()).unwrap_or("pkg");
+    // temp_dir is dropped on failure, automatically cleaning up the directory
+    let fetched_sha = fetch_fn(temp_dir.path().to_path_buf())
+        .await
+        .map_err(|e| PackageCacheLayerError::FetchError(Arc::new(e)))?;
 
-        // Use tempfile::Builder to create a temp directory with automatic cleanup on failure
-        let temp_dir = tempfile::Builder::new()
-            .prefix(&format!(".{prefix}"))
-            .tempdir_in(parent_dir)
-            .map_err(|e| {
-                PackageCacheLayerError::OtherError(Box::new(std::io::Error::other(format!(
-                    "failed to create temp directory in '{}': {}",
-                    parent_dir.display(),
-                    e
-                ))))
-            })?;
+    // Take ownership of the temp directory path so it won't be auto-deleted
+    let temp_path = temp_dir.keep();
 
-        // Fetch/extract the package to the temporary directory.
-        let fetch_result = fetch_fn(temp_dir.path().to_path_buf()).await;
-
-        // Handle fetch result
-        match fetch_result {
-            Ok(fetched_sha) => {
-                // Take ownership of the temp directory path so it won't be auto-deleted
-                let temp_path = temp_dir.keep();
-
-                // Remove any existing (potentially corrupted) directory at the final path
-                if path.is_dir() {
-                    tokio_fs::remove_dir_all(&path).await.map_err(|e| {
-                        PackageCacheLayerError::OtherError(Box::new(std::io::Error::other(
-                            format!(
-                                "failed to remove existing cache directory '{}': {}",
-                                path.display(),
-                                e
-                            ),
-                        )))
-                    })?;
-                }
-
-                // Atomically rename the temp directory into the cache;
-                // see `rename_with_retry` for the Windows retry rationale.
-                rename_with_retry(&temp_path, &path).await.map_err(|e| {
-                    PackageCacheLayerError::OtherError(Box::new(std::io::Error::other(format!(
-                        "failed to rename temp directory '{}' to '{}': {}",
-                        temp_path.display(),
-                        path.display(),
-                        e
-                    ))))
-                })?;
-
-                // Record the hash of what was actually fetched, not the one
-                // that was asked for. Bump the revision again: anyone who
-                // validated the old package while it was being replaced must
-                // not mistake the new one for it.
-                let new_revision = cache_revision + 2;
-                metadata
-                    .as_mut()
-                    .expect("fetching opens writable cache metadata")
-                    .write_revision_and_sha(new_revision, fetched_sha.as_ref())
-                    .await?;
-
-                // After fetching, return the cache metadata with the new revision.
-                // We don't need to re-validate since we just fetched it.
-                Ok(CacheMetadata {
-                    revision: new_revision,
-                    sha256: fetched_sha,
-                    path,
-                    index_json: None,
-                    paths_json: None,
-                })
-            }
-            Err(e) => {
-                // temp_dir is dropped here, automatically cleaning up the directory
-                Err(PackageCacheLayerError::FetchError(Arc::new(e)))
-            }
-        }
-    } else {
-        Err(PackageCacheLayerError::InvalidPackage)
+    // Remove any existing (potentially corrupted) directory at the final path
+    if path.is_dir() {
+        tokio_fs::remove_dir_all(path).await.map_err(|e| {
+            PackageCacheLayerError::OtherError(Box::new(std::io::Error::other(format!(
+                "failed to remove existing cache directory '{}': {}",
+                path.display(),
+                e
+            ))))
+        })?;
     }
+
+    // Atomically rename the temp directory into the cache;
+    // see `rename_with_retry` for the Windows retry rationale.
+    rename_with_retry(&temp_path, path).await.map_err(|e| {
+        PackageCacheLayerError::OtherError(Box::new(std::io::Error::other(format!(
+            "failed to rename temp directory '{}' to '{}': {}",
+            temp_path.display(),
+            path.display(),
+            e
+        ))))
+    })?;
+
+    // Record the hash of what was actually fetched, not the one
+    // that was asked for. Bump the revision again: anyone who
+    // validated the old package while it was being replaced must
+    // not mistake the new one for it.
+    let new_revision = cache_revision + 2;
+    locked
+        .write_revision_and_sha(new_revision, fetched_sha.as_ref())
+        .await?;
+
+    Ok(CacheMetadata {
+        revision: new_revision,
+        sha256: fetched_sha,
+        path: path.to_path_buf(),
+        index_json: None,
+        paths_json: None,
+    })
 }
 
 struct PassthroughReporter {
@@ -1476,7 +1525,7 @@ mod test {
         path::{Path, PathBuf},
         sync::{
             Arc,
-            atomic::{AtomicBool, Ordering},
+            atomic::{AtomicBool, AtomicUsize, Ordering},
         },
     };
 
@@ -2657,6 +2706,53 @@ mod test {
             .unwrap();
 
         assert_eq!(cache_c_lock.revision(), 4);
+    }
+
+    #[tokio::test]
+    async fn test_independent_caches_fetch_a_missing_package_once() {
+        const CONTENDERS: usize = 4;
+        let packages_dir = tempdir().unwrap();
+        let package_path = get_test_data_dir().join("clobber/clobber-python-0.1.0-cpython.conda");
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let start = Arc::new(tokio::sync::Barrier::new(CONTENDERS));
+
+        let contenders = (0..CONTENDERS).map(|_| {
+            let cache = PackageCache::new(packages_dir.path());
+            let package_path = package_path.clone();
+            let fetches = fetches.clone();
+            let start = start.clone();
+            tokio::spawn(async move {
+                start.wait().await;
+                cache
+                    .get_or_fetch(
+                        CondaArchiveIdentifier::try_from_path(&package_path).unwrap(),
+                        move |destination| {
+                            let package_path = package_path.clone();
+                            let fetches = fetches.clone();
+                            async move {
+                                fetches.fetch_add(1, Ordering::SeqCst);
+                                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                                let extracted = rattler_package_streaming::tokio::fs::extract(
+                                    &package_path,
+                                    &destination,
+                                )
+                                .await?;
+                                Ok::<_, ExtractError>(Some(extracted.sha256))
+                            }
+                        },
+                        None,
+                    )
+                    .await
+                    .unwrap()
+            })
+        });
+        let results = futures::future::join_all(contenders).await;
+
+        assert_eq!(fetches.load(Ordering::SeqCst), 1);
+        for result in results {
+            let metadata = result.unwrap();
+            assert!(metadata.path().join("info/index.json").is_file());
+        }
     }
 
     fn get_file_name_from_path(path: &Path) -> &str {
