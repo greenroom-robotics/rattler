@@ -1249,17 +1249,15 @@ where
 {
     let lock_file_path = cache_lock::metadata_path(&path);
     let mut metadata = open_metadata(&lock_file_path, fetch.is_some()).await?;
-
-    let existing = validate_existing(
-        &path,
+    let check = EntryCheck {
+        path: &path,
         known_valid_revision,
         given_sha,
-        metadata.as_mut(),
-        reporter.as_deref(),
+        reporter: reporter.as_deref(),
         validation_mode,
-    )
-    .await?;
-    if let Some(valid) = existing {
+    };
+
+    if let Some(valid) = check.validate(metadata.as_mut()).await? {
         return Ok(valid);
     }
 
@@ -1271,16 +1269,7 @@ where
         .lock_exclusive()
         .await?;
 
-    let populated_meanwhile = validate_existing(
-        &path,
-        known_valid_revision,
-        given_sha,
-        Some(&mut locked),
-        reporter.as_deref(),
-        validation_mode,
-    )
-    .await?;
-    if let Some(valid) = populated_meanwhile {
+    if let Some(valid) = check.validate(Some(&mut locked)).await? {
         return Ok(valid);
     }
 
@@ -1309,87 +1298,103 @@ async fn open_metadata(
     Ok(Some(CacheMetadataFile::acquire(lock_file_path).await?))
 }
 
-/// Returns the metadata of the entry at `path` if it is present and valid.
-async fn validate_existing(
-    path: &Path,
+/// What a cache entry is checked against, independent of its metadata file.
+#[derive(Clone, Copy)]
+struct EntryCheck<'a> {
+    path: &'a Path,
     known_valid_revision: Option<u64>,
-    given_sha: Option<&Sha256Hash>,
-    mut metadata: Option<&mut CacheMetadataFile>,
-    reporter: Option<&dyn CacheReporter>,
+    given_sha: Option<&'a Sha256Hash>,
+    reporter: Option<&'a dyn CacheReporter>,
     validation_mode: ValidationMode,
-) -> Result<Option<CacheMetadata>, PackageCacheLayerError> {
-    let (cache_revision, locked_sha256) = match metadata.as_deref_mut() {
-        Some(metadata) => (metadata.read_revision()?, metadata.read_sha256()?),
-        None => (0, None),
-    };
+}
 
-    let hash_mismatch = !cache_lock::sha256_satisfies(given_sha, locked_sha256.as_ref());
+impl EntryCheck<'_> {
+    /// Returns the metadata of the entry if it is present and valid.
+    async fn validate(
+        self,
+        mut metadata: Option<&mut CacheMetadataFile>,
+    ) -> Result<Option<CacheMetadata>, PackageCacheLayerError> {
+        let Self {
+            path,
+            known_valid_revision,
+            given_sha,
+            reporter,
+            validation_mode,
+        } = self;
+        let (cache_revision, locked_sha256) = match metadata.as_deref_mut() {
+            Some(metadata) => (metadata.read_revision()?, metadata.read_sha256()?),
+            None => (0, None),
+        };
 
-    if !path.is_dir() {
-        tracing::debug!("cache directory does not exist");
-        return Ok(None);
-    }
-    if hash_mismatch {
-        tracing::warn!(
-            "hash mismatch, wanted a package at location {} with hash {} but the cached package has hash {}, fetching package",
-            path.display(),
-            given_sha.map_or(String::from("<unknown>"), hex::encode),
-            locked_sha256.map_or(String::from("<unknown>"), hex::encode)
-        );
-        return Ok(None);
-    }
+        let hash_mismatch = !cache_lock::sha256_satisfies(given_sha, locked_sha256.as_ref());
 
-    let reporter = reporter.map(|r| (r, r.on_validate_start()));
-
-    // If we know the revision is already valid we can return immediately.
-    if metadata.is_some() && known_valid_revision == Some(cache_revision) {
-        if let Some((reporter, index)) = reporter {
-            reporter.on_validate_complete(index);
+        if !path.is_dir() {
+            tracing::debug!("cache directory does not exist");
+            return Ok(None);
         }
-        return Ok(Some(CacheMetadata {
-            revision: cache_revision,
-            sha256: locked_sha256,
-            path: path.to_path_buf(),
-            index_json: None,
-            paths_json: None,
-        }));
-    }
+        if hash_mismatch {
+            tracing::warn!(
+                "hash mismatch, wanted a package at location {} with hash {} but the cached package has hash {}, fetching package",
+                path.display(),
+                given_sha.map_or(String::from("<unknown>"), hex::encode),
+                locked_sha256.map_or(String::from("<unknown>"), hex::encode)
+            );
+            return Ok(None);
+        }
 
-    let path_inner = path.to_path_buf();
-    let validation_result = tokio::task::spawn_blocking(move || {
-        validate_package_directory(&path_inner, validation_mode)
-    })
-    .await;
+        let reporter = reporter.map(|r| (r, r.on_validate_start()));
 
-    if let Some((reporter, index)) = reporter {
-        reporter.on_validate_complete(index);
-    }
-
-    match validation_result {
-        Ok(Ok((index_json, paths_json))) => {
-            tracing::debug!("validation succeeded");
-            Ok(Some(CacheMetadata {
+        // If we know the revision is already valid we can return immediately.
+        if metadata.is_some() && known_valid_revision == Some(cache_revision) {
+            if let Some((reporter, index)) = reporter {
+                reporter.on_validate_complete(index);
+            }
+            return Ok(Some(CacheMetadata {
                 revision: cache_revision,
                 sha256: locked_sha256,
                 path: path.to_path_buf(),
-                index_json: Some(index_json),
-                paths_json: Some(paths_json),
-            }))
+                index_json: None,
+                paths_json: None,
+            }));
         }
-        Ok(Err(e)) => {
-            tracing::warn!("validation for {path:?} failed: {e}");
-            if let Some(cause) = e.source() {
-                tracing::debug!(
-                    "  Caused by: {}",
-                    std::iter::successors(Some(cause), |e| (*e).source()).format("\n  Caused by: ")
-                );
+
+        let path_inner = path.to_path_buf();
+        let validation_result = tokio::task::spawn_blocking(move || {
+            validate_package_directory(&path_inner, validation_mode)
+        })
+        .await;
+
+        if let Some((reporter, index)) = reporter {
+            reporter.on_validate_complete(index);
+        }
+
+        match validation_result {
+            Ok(Ok((index_json, paths_json))) => {
+                tracing::debug!("validation succeeded");
+                Ok(Some(CacheMetadata {
+                    revision: cache_revision,
+                    sha256: locked_sha256,
+                    path: path.to_path_buf(),
+                    index_json: Some(index_json),
+                    paths_json: Some(paths_json),
+                }))
             }
-            Ok(None)
+            Ok(Err(e)) => {
+                tracing::warn!("validation for {path:?} failed: {e}");
+                if let Some(cause) = e.source() {
+                    tracing::debug!(
+                        "  Caused by: {}",
+                        std::iter::successors(Some(cause), |e| (*e).source())
+                            .format("\n  Caused by: ")
+                    );
+                }
+                Ok(None)
+            }
+            Err(e) => match e.try_into_panic() {
+                Ok(panic) => std::panic::resume_unwind(panic),
+                Err(_) => Ok(None),
+            },
         }
-        Err(e) => match e.try_into_panic() {
-            Ok(panic) => std::panic::resume_unwind(panic),
-            Err(_) => Ok(None),
-        },
     }
 }
 
