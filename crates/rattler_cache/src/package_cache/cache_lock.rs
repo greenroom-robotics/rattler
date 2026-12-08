@@ -233,6 +233,10 @@ impl CacheMetadataFile {
     /// Blocks until this process holds the exclusive file lock on the
     /// metadata file, and returns the handle in a guard that releases the
     /// lock on drop.
+    ///
+    /// On Windows the lock is mandatory, so other processes reading this file
+    /// without the lock may fail while it is held. This is inferred from how
+    /// `fs4` locks on Windows and has not been tested.
     pub(super) async fn lock_exclusive(
         self,
     ) -> Result<LockedCacheMetadata, PackageCacheLayerError> {
